@@ -227,7 +227,7 @@
     </div>
 
     <div class="field">
-      <input id="fileInput" type="file" accept=".csv,text/csv" />
+      <input id="fileInput" type="file" accept=".csv,.zip,text/csv,application/zip" />
     </div>
 
     <div class="field">
@@ -256,7 +256,7 @@
     </div>
 
     <div class="field">
-      <label for="spread">Spread</label>
+      <label for="spread" id="spreadLabel">Spread</label>
       <input id="spread" type="number" min="0" step="0.01" value="0.28" />
     </div>
 
@@ -284,9 +284,10 @@
     </div>
     <div id="hover-info"></div>
     <div id="dropzone">
-      <div>📈 <strong>Drop a tick-data CSV here</strong> or use the file picker above</div>
-      <div>Expected columns (case-insensitive, flexible order): a timestamp column (e.g. <code>time</code>, <code>timestamp</code>, <code>datetime</code>, <code>date</code>) and a price column (e.g. <code>price</code>, <code>last</code>, <code>bid</code>, <code>close</code>). Optional <code>volume</code>.</div>
+      <div>📈 <strong>Drop a tick-data CSV or ZIP here</strong> or use the file picker above</div>
+      <div>Expected columns (case-insensitive, flexible order): a timestamp column (e.g. <code>time</code>, <code>timestamp</code>, <code>datetime</code>, <code>date</code>) and either a single price column (<code>price</code>, <code>last</code>, <code>close</code>, <code>bid</code>) or separate <code>Bid</code> + <code>Ask</code> columns. Optional <code>volume</code> / <code>symbol</code>.</div>
       <div>Example: <code>2024-01-02 00:00:00.123,2062.45,1</code></div>
+      <div>A <code>.zip</code> containing one CSV is unzipped automatically, entirely in-browser.</div>
     </div>
   </div>
 
@@ -327,6 +328,16 @@
   let autoScroll = true;
   let spread = 0.28;
   let chartStyle = "bars";
+  let hasRealSpread = false;
+
+  function getQuote() {
+    const t = tickCursor > 0 ? ticks[tickCursor - 1] : null;
+    if (t && t.bid != null && t.ask != null) {
+      return { bid: t.bid, ask: t.ask, real: true };
+    }
+    const lastPrice = candles.length > 0 ? candles[candles.length - 1].c : 0;
+    return { bid: lastPrice - spread / 2, ask: lastPrice + spread / 2, real: false };
+  }
 
   // ---------- DOM ----------
   const fileInput = document.getElementById("fileInput");
@@ -387,6 +398,9 @@
   const TIME_KEYS = ["timestamp", "time", "datetime", "date", "ts"];
   const PRICE_KEYS = ["price", "last", "close", "bid", "ask", "value", "mid"];
   const VOLUME_KEYS = ["volume", "vol", "qty", "quantity", "size"];
+  const BID_KEYS = ["bid"];
+  const ASK_KEYS = ["ask"];
+  const SYMBOL_KEYS = ["symbol", "instrument", "pair", "ticker"];
 
   function findColumn(headers, keys) {
     const lower = headers.map(h => h.toLowerCase().replace(/[^a-z0-9]/g, ""));
@@ -436,12 +450,16 @@
     );
 
     let startIdx = 1;
-    let timeIdx, priceIdx, volIdx;
+    let timeIdx, priceIdx, volIdx, bidIdx = -1, askIdx = -1, symbolIdx = -1, detectedSymbol = null;
 
     if (looksLikeHeader) {
       timeIdx = findColumn(headerCells, TIME_KEYS);
       priceIdx = findColumn(headerCells, PRICE_KEYS);
       volIdx = findColumn(headerCells, VOLUME_KEYS);
+      bidIdx = findColumn(headerCells, BID_KEYS);
+      askIdx = findColumn(headerCells, ASK_KEYS);
+      symbolIdx = findColumn(headerCells, SYMBOL_KEYS);
+      if (bidIdx === -1 || askIdx === -1 || bidIdx === askIdx) { bidIdx = -1; askIdx = -1; }
     } else {
       // No header: assume common tick formats.
       // Try: date,time,bid,ask,volume (MetaTrader) or timestamp,price,volume
@@ -476,24 +494,98 @@
       }
 
       const t = tRaw != null ? parseTimestamp(tRaw) : i - startIdx; // fallback: synthetic sequence
-      let priceVal = row[priceIdx];
-      let price = parseFloat(priceVal);
-      if (isNaN(price)) continue;
       if (isNaN(t)) continue;
 
       const volume = volIdx >= 0 && volIdx < row.length ? (parseFloat(row[volIdx]) || 0) : 1;
 
-      out.push({ t, price, volume });
+      if (bidIdx !== -1 && askIdx !== -1 && bidIdx < row.length && askIdx < row.length) {
+        const bid = parseFloat(row[bidIdx]);
+        const ask = parseFloat(row[askIdx]);
+        if (isNaN(bid) || isNaN(ask)) continue;
+        out.push({ t, price: (bid + ask) / 2, bid, ask, volume });
+      } else {
+        const price = parseFloat(row[priceIdx]);
+        if (isNaN(price)) continue;
+        out.push({ t, price, volume });
+      }
+
+      if (detectedSymbol === null && symbolIdx !== -1 && symbolIdx < row.length && row[symbolIdx]) {
+        detectedSymbol = row[symbolIdx];
+      }
     }
 
     out.sort((a, b) => a.t - b.t);
-    return out;
+    return { ticks: out, symbol: detectedSymbol };
   }
 
   function deriveSymbolName(filename) {
     const base = filename.replace(/\.[^.]+$/, "");
     const letters = base.replace(/[^A-Za-z]/g, "").toUpperCase();
     return letters.slice(0, 10) || "SYMBOL";
+  }
+
+  // ---------- ZIP unpacking (native, no external libraries) ----------
+  // Reads the ZIP's central directory, locates the first .csv entry, and
+  // inflates it via the browser's built-in DecompressionStream.
+  async function unzipFirstCsv(arrayBuffer) {
+    const view = new DataView(arrayBuffer);
+    const bytes = new Uint8Array(arrayBuffer);
+    const len = bytes.length;
+    const EOCD_SIG = 0x06054b50;
+    const CDH_SIG = 0x02014b50;
+    const LFH_SIG = 0x04034b50;
+
+    let eocdOffset = -1;
+    const minEOCD = 22;
+    const searchStart = Math.max(0, len - minEOCD - 65535);
+    for (let i = len - minEOCD; i >= searchStart; i--) {
+      if (view.getUint32(i, true) === EOCD_SIG) { eocdOffset = i; break; }
+    }
+    if (eocdOffset === -1) throw new Error("Not a valid ZIP file (end-of-central-directory record not found).");
+
+    const totalEntries = view.getUint16(eocdOffset + 10, true);
+    const centralDirOffset = view.getUint32(eocdOffset + 16, true);
+
+    let offset = centralDirOffset;
+    let csvEntry = null;
+    for (let e = 0; e < totalEntries; e++) {
+      if (view.getUint32(offset, true) !== CDH_SIG) throw new Error("Corrupt ZIP central directory.");
+      const compressionMethod = view.getUint16(offset + 10, true);
+      const compressedSize = view.getUint32(offset + 20, true);
+      const fnameLen = view.getUint16(offset + 28, true);
+      const extraLen = view.getUint16(offset + 30, true);
+      const commentLen = view.getUint16(offset + 32, true);
+      const localHeaderOffset = view.getUint32(offset + 42, true);
+      const fname = new TextDecoder().decode(bytes.subarray(offset + 46, offset + 46 + fnameLen));
+      if (!csvEntry && /\.csv$/i.test(fname)) {
+        csvEntry = { fname, compressionMethod, compressedSize, localHeaderOffset };
+      }
+      offset += 46 + fnameLen + extraLen + commentLen;
+    }
+    if (!csvEntry) throw new Error("No .csv file found inside the ZIP archive.");
+
+    const lh = csvEntry.localHeaderOffset;
+    if (view.getUint32(lh, true) !== LFH_SIG) throw new Error("Corrupt ZIP local file header.");
+    const lhFnameLen = view.getUint16(lh + 26, true);
+    const lhExtraLen = view.getUint16(lh + 28, true);
+    const dataStart = lh + 30 + lhFnameLen + lhExtraLen;
+    const compressedData = bytes.subarray(dataStart, dataStart + csvEntry.compressedSize);
+
+    let outBytes;
+    if (csvEntry.compressionMethod === 0) {
+      outBytes = compressedData;
+    } else if (csvEntry.compressionMethod === 8) {
+      if (typeof DecompressionStream === "undefined") {
+        throw new Error("This browser can't decompress ZIP files (DecompressionStream API missing). Please extract the CSV manually and upload it directly.");
+      }
+      const ds = new DecompressionStream("deflate-raw");
+      const stream = new Blob([compressedData]).stream().pipeThrough(ds);
+      outBytes = new Uint8Array(await new Response(stream).arrayBuffer());
+    } else {
+      throw new Error("Unsupported ZIP compression method (" + csvEntry.compressionMethod + "). Only stored or deflate entries are supported.");
+    }
+
+    return { text: new TextDecoder("utf-8").decode(outBytes), filename: csvEntry.fname };
   }
 
   // ---------- Candle aggregation ----------
@@ -578,9 +670,10 @@
     const visible = candles.slice(viewStart, viewStart + viewCount);
     if (visible.length === 0) return;
 
+    const quote = getQuote();
     const lastPrice = candles[candles.length - 1].c;
-    const bid = lastPrice - spread / 2;
-    const ask = lastPrice + spread / 2;
+    const bid = quote.bid;
+    const ask = quote.ask;
 
     let min = Infinity, max = -Infinity;
     for (const c of visible) {
@@ -617,14 +710,17 @@
       ctx.fillText(price.toFixed(decimals), w - PADDING.right + 8, y);
     }
 
-    // X axis time labels (sparse)
+    // X axis time labels — skip any label that would overlap the previous one
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     ctx.fillStyle = "#555555";
-    const labelEvery = Math.max(1, Math.ceil(visible.length / 6));
-    for (let i = 0; i < visible.length; i += labelEvery) {
+    const minLabelSpacing = 70;
+    let lastLabelX = -Infinity;
+    for (let i = 0; i < visible.length; i++) {
       const x = xFor(i);
+      if (x - lastLabelX < minLabelSpacing) continue;
       ctx.fillText(formatTime(visible[i].t, timeframeSec), x, h - PADDING.bottom + 6);
+      lastLabelX = x;
     }
 
     if (chartStyle === "bars") {
@@ -680,7 +776,7 @@
 
     lastRenderedVisible = visible;
     lastRenderGeom = { xFor, yFor, slot, chartW, chartH };
-    lastQuote = { bid, ask, decimals };
+    lastQuote = { bid, ask, decimals, real: quote.real };
     updateQuoteBar();
   }
 
@@ -716,6 +812,11 @@
     }
     sellPxEl.textContent = lastQuote.bid.toFixed(lastQuote.decimals);
     buyPxEl.textContent = lastQuote.ask.toFixed(lastQuote.decimals);
+    if (lastQuote.real) {
+      spreadDisplayEl.textContent = (lastQuote.ask - lastQuote.bid).toFixed(2) + " (live)";
+    } else {
+      spreadDisplayEl.textContent = spread.toFixed(2);
+    }
   }
 
   function updateStatus() {
@@ -813,33 +914,48 @@
   });
 
   // ---------- File loading ----------
-  function loadFile(file) {
+  async function loadFile(file) {
     if (!file) return;
-    statusEl.textContent = "Reading file…";
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      try {
-        const parsed = parseCsv(e.target.result);
-        if (parsed.length === 0) throw new Error("No valid tick rows found.");
-        ticks = parsed;
-        symbolNameEl.textContent = deriveSymbolName(file.name);
-        dropzone.classList.add("hidden");
-        stopPlaying();
-        resetCandles();
-        drawChart();
-        playBtn.disabled = false;
-        resetBtn.disabled = false;
-        playBtn.textContent = "▶ Play";
-        updateStatus();
-      } catch (err) {
-        alert("Failed to parse CSV: " + err.message);
-        statusEl.textContent = "Failed to parse file";
+    playBtn.disabled = true;
+    resetBtn.disabled = true;
+    try {
+      let text, sourceName;
+      if (/\.zip$/i.test(file.name)) {
+        statusEl.textContent = "Unzipping…";
+        const buf = await file.arrayBuffer();
+        const unzipped = await unzipFirstCsv(buf);
+        text = unzipped.text;
+        sourceName = unzipped.filename;
+      } else {
+        statusEl.textContent = "Reading file…";
+        text = await file.text();
+        sourceName = file.name;
       }
-    };
-    reader.onerror = () => {
-      alert("Failed to read file.");
-    };
-    reader.readAsText(file);
+
+      statusEl.textContent = "Parsing ticks…";
+      const parsed = parseCsv(text);
+      if (parsed.ticks.length === 0) throw new Error("No valid tick rows found.");
+
+      ticks = parsed.ticks;
+      hasRealSpread = ticks.length > 0 && ticks[0].bid != null;
+      symbolNameEl.textContent = (parsed.symbol || deriveSymbolName(sourceName)).toUpperCase();
+      spreadInput.disabled = hasRealSpread;
+      document.getElementById("spreadLabel").textContent = hasRealSpread ? "Spread (live)" : "Spread";
+
+      dropzone.classList.add("hidden");
+      stopPlaying();
+      resetCandles();
+      drawChart();
+      playBtn.disabled = false;
+      resetBtn.disabled = false;
+      playBtn.textContent = "▶ Play";
+      updateStatus();
+    } catch (err) {
+      alert("Failed to load file: " + err.message);
+      statusEl.textContent = "Failed to load file";
+      playBtn.disabled = ticks.length === 0;
+      resetBtn.disabled = ticks.length === 0;
+    }
   }
 
   fileInput.addEventListener("change", (e) => {
